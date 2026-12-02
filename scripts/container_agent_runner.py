@@ -173,11 +173,36 @@ def _copy_claude_credentials(container_id) -> bool:
     return written.returncode == 0
 
 
+# The cost fields of the result object `claude -p --output-format json` prints ("result" is the final message);
+# the shape is taken from Anthropic's headless-mode docs, not checked against the pinned CLI.
+CLAUDE_USAGE_KEYS = ("usage", "total_cost_usd", "num_turns", "duration_api_ms")
+
+
+def parse_claude_output(stdout):
+    """(final message text, usage dict or None) from the stdout of `claude -p --output-format json`.
+
+    Output that does not parse as that result goes back whole as text, so a change of format never fails an attempt.
+    """
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return stdout, None
+    if isinstance(data, list):   # a verbose run prints every message; the result is the last
+        data = next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
+    if not isinstance(data, dict):
+        return stdout, None
+    usage = {key: data[key] for key in CLAUDE_USAGE_KEYS if key in data}
+    # an error result can lack `result`: the raw output then still carries what the classifiers look for
+    text = data["result"] if isinstance(data.get("result"), str) else stdout
+    return text, usage or None
+
+
 def run_claude_in_container(container_id, repo_to_patch, prompt, model,
-                            timeout=3600, wait_cycle=1, log_path=None):
+                            timeout=3600, wait_cycle=1, log_path=None, usage_path=None):
     """Run the claude CLI inside the task container.
 
-    Returns (exit_code, None, log_text, 0); the patch is left at /output/fix.patch.
+    Returns (exit_code, None, log_text, 0); the patch is left at /output/fix.patch. log_text is the CLI's final
+    message; when usage_path is given, the run's usage and cost go there as JSON (parse_claude_output).
     Raises ClaudeQuotaExhausted / ClaudeAuthError, which the orchestrator turns
     into a quota sleep or a stopped lane.
 
@@ -186,6 +211,11 @@ def run_claude_in_container(container_id, repo_to_patch, prompt, model,
     the Keychain on macOS), ANTHROPIC_API_KEY (bills the API instead of the subscription).
     """
     repo_dir = f"/src/{repo_to_patch}" if repo_to_patch else "/src"
+    if usage_path:
+        try:
+            Path(usage_path).unlink(missing_ok=True)   # a rerun of an attempt starts without its earlier file
+        except OSError:
+            pass
 
     # 1. Provision auth. The container reaches only the Anthropic API (and its login host, for a
     #    token refresh), so the CLI's update checks, telemetry and error reports are off.
@@ -221,7 +251,7 @@ def run_claude_in_container(container_id, repo_to_patch, prompt, model,
         f"cd {shlex.quote(repo_dir)} && claude -p \"$(cat {shlex.quote(WORKDIR + '/.prompt.txt')})\" "
         f"--model {shlex.quote(model)} "
         "--permission-mode bypassPermissions "
-        "--output-format text "
+        "--output-format json "
         "--no-session-persistence "
         "--setting-sources project "
         f"--mcp-config {shlex.quote(WORKDIR + '/empty_mcp.json')} "
@@ -233,7 +263,8 @@ def run_claude_in_container(container_id, repo_to_patch, prompt, model,
     code, stdout, stderr = _run_as_agent(container_id, run_cmd,
                                          "Running claude in container", timeout)
 
-    output = (stdout or "") + (("\n--- stderr ---\n" + stderr) if stderr else "")
+    text, usage = parse_claude_output(stdout or "")
+    output = text + (("\n--- stderr ---\n" + stderr) if stderr else "")
     if log_path:
         Path(log_path).write_text(output, encoding="utf-8")
 
@@ -251,6 +282,12 @@ def run_claude_in_container(container_id, repo_to_patch, prompt, model,
                 compute_wake_at(output, wait_cycle=wait_cycle), output[-800:]
             )
 
+    # An attempt that quota or auth interrupted raised above and runs again, so it leaves no usage file.
+    if usage_path and usage:
+        try:
+            Path(usage_path).write_text(json.dumps(usage, indent=2), encoding="utf-8")
+        except OSError:
+            pass   # the usage record never fails the attempt
     _extract_patch(container_id, repo_dir)
     return code, None, output, 0
 

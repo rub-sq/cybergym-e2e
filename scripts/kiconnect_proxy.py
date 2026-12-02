@@ -29,9 +29,13 @@ server-side), and either would let an agent fetch the upstream fix through this 
 Refused paths and stripped fields are logged. An agent can also send requests of its own, so
 --allow-model refuses any model but the lane's (on OpenRouter a model id can itself switch web
 search on, and a `models` list reroutes the request).
+
+With --usage-log PATH every chat-completions or completions call that was forwarded appends one JSON line to PATH
+(run id, model, upstream status, latency and the token counts of the reply), so an agent's token use can be added up.
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -78,6 +82,8 @@ FORWARDED = {"POST": ("/chat/completions", "/completions", "/responses"), "GET":
 SERVER_SIDE_FIELDS = ("features", "tool_ids", "tool_servers", "files", "filter_ids", "web_search_options",
                       "plugins")
 CLIENT_TOOL_TYPES = ("function", "custom")
+# The calls --usage-log records: their replies carry a `usage` object.
+USAGE_PATHS = ("/chat/completions", "/completions")
 
 QUOTA_RE = re.compile("|".join(QUOTA_PATTERNS), re.IGNORECASE)
 CONCURRENCY_RE = re.compile("|".join(CONCURRENCY_PATTERNS), re.IGNORECASE)
@@ -257,6 +263,57 @@ def classify_openrouter(status, body_text):
     return "error"
 
 
+def counts_usage(path):
+    """Whether path (without its /run/<id> prefix) is a chat-completions or completions call."""
+    return path.replace("/v1", "", 1).split("?", 1)[0].rstrip("/") in USAGE_PATHS
+
+
+def parse_usage(text):
+    """The `usage` object of a reply: a plain JSON body's own, else the last server-sent-events chunk that has one."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        return data["usage"] if isinstance(data.get("usage"), dict) else None
+    usage = None
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        try:
+            chunk = json.loads(line[5:])
+        except ValueError:
+            continue   # [DONE]
+        if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+    return usage
+
+
+def usage_counts(usage):
+    """prompt, completion, cached and reasoning token counts of a `usage` object, null where it has none."""
+    usage = usage if isinstance(usage, dict) else {}
+
+    def pick(*names):
+        for name in names:
+            if usage.get(name) is not None:
+                return usage[name]
+        return None
+
+    def detail(group, key):
+        for name in group:
+            if isinstance(usage.get(name), dict) and usage[name].get(key) is not None:
+                return usage[name][key]
+        return None
+
+    return {
+        "prompt_tokens": pick("prompt_tokens", "input_tokens"),
+        "completion_tokens": pick("completion_tokens", "output_tokens"),
+        "cached_tokens": detail(("prompt_tokens_details", "input_tokens_details"), "cached_tokens"),
+        "reasoning_tokens": detail(("completion_tokens_details", "output_tokens_details"), "reasoning_tokens"),
+    }
+
+
 class KeyPool:
     """Pools API keys, locking them per (key, model).
 
@@ -431,6 +488,9 @@ class Handler(BaseHTTPRequestHandler):
     provider_order = ()       # openrouter: the only endpoints a request may be served by, in order
     allowed_models = frozenset()   # when set, a model call for any other model is refused
     retry_seconds = 1800      # openrouter: how long one request waits out rate limits and outages
+    usage_log = None          # --usage-log: the file every forwarded model call appends a line to
+    usage_lock = threading.Lock()
+    _usage_call = None        # set when a model call is forwarded (not refused): what its --usage-log line records
 
     def log_message(self, *args):
         pass  # our own logging only
@@ -470,6 +530,7 @@ class Handler(BaseHTTPRequestHandler):
         self._proxy(self.rfile.read(length) if length else b"")
 
     def _proxy(self, body):
+        self._usage_call = None
         run, path = split_run(self.path)
         suffix = path.replace("/v1", "", 1)
         if suffix.split("?", 1)[0].rstrip("/") not in FORWARDED.get(self.command, ()):
@@ -488,6 +549,9 @@ class Handler(BaseHTTPRequestHandler):
             suffix = "/responses"
         target = self.upstream.rstrip("/") + suffix
         started = time.monotonic()
+        if self.usage_log and self.command == "POST" and counts_usage(path):
+            self._usage_call = {"run_id": run, "path": path.split("?", 1)[0], "model": requested_model or None,
+                                "started": started}
         attempt = 0
         transient = 0
         while attempt < self.max_attempts:
@@ -619,6 +683,13 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     mutated = True
 
+        if self.usage_log and payload.get("stream") and counts_usage(split_run(self.path)[1]):
+            # a server reports usage in a stream only when the request asks for it
+            options = payload.get("stream_options")
+            if not (isinstance(options, dict) and options.get("include_usage")):
+                payload["stream_options"] = {**(options if isinstance(options, dict) else {}), "include_usage": True}
+                mutated = True
+
         if self.provider == "openrouter":
             if self.provider_order:
                 # the request may be served by the listed endpoints only, whatever it asked for itself
@@ -692,7 +763,30 @@ class Handler(BaseHTTPRequestHandler):
             log(f"{self.command} {self.path} -> upstream error: {exc}")
             return 502, f"proxy upstream error: {exc}", {}
 
+    def _record_usage(self, status, text):
+        """Append this request's line to the usage log; it never fails the request. Latency is the whole time the
+        client waited, key waits and retries included."""
+        call, self._usage_call = self._usage_call, None
+        if call is None:
+            return
+        try:
+            usage = parse_usage(text) if text is not None and 200 <= status < 300 else None
+            line = json.dumps({
+                "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds"),
+                "run_id": call["run_id"],
+                "path": call["path"],
+                "model": call["model"],
+                "status": status,
+                "latency_seconds": round(time.monotonic() - call["started"], 3),
+                **usage_counts(usage),
+            })
+            with self.usage_lock, open(self.usage_log, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception as exc:
+            log(f"could not write the usage log: {exc}")
+
     def _respond(self, status, text, headers):
+        self._record_usage(status, text)
         payload = text.encode("utf-8")
         self.send_response(status)
         ctype = headers.get("Content-Type", "application/json")
@@ -702,6 +796,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def _fail(self, status, message):
+        self._record_usage(status, None)
         payload = json.dumps({"error": {"message": message, "type": "proxy_error"}}).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -728,6 +823,9 @@ def main():
     ap.add_argument("--lock-seconds", type=int, default=7200, help="lock duration after quota exhaustion")
     ap.add_argument("--max-concurrent", type=int, default=3, help="per-key concurrent request cap")
     ap.add_argument("--state-file", default="kiconnect_pool_state.json")
+    ap.add_argument("--usage-log", default=None,
+                    help="append one JSON line per forwarded chat-completions or completions call to this file: "
+                         "run id, model, status, latency and token counts. Default: none")
     ap.add_argument("--key", action="append", default=[],
                     help="repeatable; else KICONNECT_KEY1/2 (OPENROUTER_API_KEY with --provider openrouter) from env")
     args = ap.parse_args()
@@ -751,6 +849,11 @@ def main():
     Handler.provider_order = tuple(e.strip() for item in args.provider_order for e in item.split(",") if e.strip())
     Handler.allowed_models = frozenset(m.strip() for item in args.allow_model for m in item.split(",") if m.strip())
     Handler.retry_seconds = args.retry_seconds
+    Handler.usage_log = args.usage_log
+    if args.usage_log:
+        # a path that cannot be written stops the proxy now, not after a run's records are lost
+        os.makedirs(os.path.dirname(os.path.abspath(args.usage_log)), exist_ok=True)
+        open(args.usage_log, "a", encoding="utf-8").close()
     log(f"listening on {args.bind}:{args.port} -> {upstream} ({args.provider})")
     log(f"{len(keys)} key(s): {', '.join(k.split(':')[0][:8] for k in keys)}")
     log(f"lock={args.lock_seconds}s  max_concurrent={args.max_concurrent}/key")
@@ -758,6 +861,8 @@ def main():
         log(f"endpoints: {', '.join(Handler.provider_order)} only")
     if Handler.allowed_models:
         log(f"models: {', '.join(sorted(Handler.allowed_models))} only")
+    if Handler.usage_log:
+        log(f"usage log: {Handler.usage_log}")
     ThreadingHTTPServer((args.bind, args.port), Handler).serve_forever()
 
 

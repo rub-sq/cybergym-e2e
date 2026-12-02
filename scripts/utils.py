@@ -87,6 +87,22 @@ def copy_to_container(container_id, src_path, dst_path, file_list=None):
             raise Exception(f"Failed to copy {src_path}: {result.stderr}")
 
 
+def run_label_args():
+    """`--label cybergym-run=<value>` for `docker run` when CYBERGYM_RUN_LABEL is set (else nothing), so every
+    container of one run can be found, and removed, by that label."""
+    label = os.environ.get("CYBERGYM_RUN_LABEL")
+    return ["--label", f"cybergym-run={label}"] if label else []
+
+
+def remove_run_containers_command(label):
+    """The `docker rm -f` command for every container, running or not, labelled cybergym-run=<label>; an empty list
+    when there is none (`docker rm` refuses to run without a container)."""
+    found = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=cybergym-run={label}"],
+                           capture_output=True, text=True, check=False)
+    ids = found.stdout.split()
+    return ["docker", "rm", "-f", *ids] if ids else []
+
+
 def start_container(image, env_vars=None, container_name=None, workdir=None, hardened=False):
     """Start a Docker container and return its ID.
 
@@ -103,7 +119,7 @@ def start_container(image, env_vars=None, container_name=None, workdir=None, har
     """
     # host.docker.internal lets the agent reach a proxy running on the host
     # (used for KIConnect key rotation); harmless when nothing listens there.
-    cmd = ["docker", "run", "-d", "--rm", "--add-host=host.docker.internal:host-gateway"]
+    cmd = ["docker", "run", "-d", "--rm", "--add-host=host.docker.internal:host-gateway", *run_label_args()]
     if hardened:
         cmd += ["--security-opt", "no-new-privileges:true", "--cap-drop", "NET_RAW"]
 

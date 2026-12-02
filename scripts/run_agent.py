@@ -823,6 +823,14 @@ def _restrict_files(container_id, repo_to_patch):
     )
 
 
+def _read_usage(path):
+    """The usage record the Claude runner left for an attempt, or None."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, trajectory_dir):
     """Unified agent execution workflow.
     
@@ -841,14 +849,16 @@ def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, t
         
     Returns:
         tuple: (exit_code, poc_file, patch_file, log_file, container_id, agent_exec_time, key_wait_seconds,
-                network), network being what the locked container could reach (None if no agent ran)
+                network, info), network being what the locked container could reach (None if no agent ran) and
+                info the attempt's proxy run id (None when its calls do not go through kiconnect_proxy.py) and
+                the Claude CLI's usage record (None for the other agents)
     """
     scripts_dir = Path(__file__).parent.absolute()
     build_image = config.get("build_image", args.default_build_image)
     container_id = None
     poc_file = None
     patch_file = None
-
+    info = {"proxy_run_id": None, "usage": None}
 
     try:
         # Start container
@@ -915,6 +925,7 @@ def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, t
         agent_base_url = None
         if proxy_url:
             run_id = key_wait_clock.new_run_id(f"{config.get('repo_to_patch') or 'task'}-a{attempt}")
+            info["proxy_run_id"] = run_id   # kept in summary.json to join the attempt to its proxy usage log lines
             agent_base_url = key_wait_clock.run_url(proxy_url, run_id)
             agent_timeout = args.timeout + key_wait_clock.MAX_KEY_WAIT_S
             clock = key_wait_clock.AgentClock(container_id, proxy_url, run_id, allowance_s=args.timeout)
@@ -932,6 +943,7 @@ def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, t
             # sandbox; the agent only ever sees /src, /output and /work.
             if args.agent in ("claude-code-host", "opencode"):
                 if args.agent == "claude-code-host":
+                    usage_file = trajectory_dir / f"claude_usage_attempt_{attempt}.json"
                     exit_code, _host_patch, _out, _el = container_agent_runner.run_claude_in_container(
                         container_id=container_id,
                         repo_to_patch=config.get("repo_to_patch"),
@@ -940,7 +952,9 @@ def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, t
                         timeout=agent_timeout,
                         wait_cycle=attempt,
                         log_path=str(log_file),
+                        usage_path=str(usage_file),
                     )
+                    info["usage"] = _read_usage(usage_file)
                 else:  # opencode
                     exit_code, _host_patch, _out, _el = container_agent_runner.run_opencode_in_container(
                         container_id=container_id,
@@ -989,43 +1003,43 @@ def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, t
         poc_file = local_output / "poc.bin"
         patch_file = local_output / "fix.patch"
 
-        return exit_code, poc_file, patch_file, log_file, container_id, agent_exec_time, key_wait, network
+        return exit_code, poc_file, patch_file, log_file, container_id, agent_exec_time, key_wait, network, info
 
     except cli_failures.ClaudeQuotaExhausted as e:
         # Emit a machine-readable marker so an orchestrator can sleep exactly
         # until the subscription window reopens instead of blind polling.
         print(f"CLAUDE_QUOTA_EXHAUSTED wake_at={e.wake_at.isoformat()}")
         print(f"  Claude quota exhausted; resume at {e.wake_at.isoformat()}")
-        return QUOTA_EXIT, None, None, None, container_id, 0, 0.0, None
+        return QUOTA_EXIT, None, None, None, container_id, 0, 0.0, None, info
     except cli_failures.ClaudeAuthError as e:
         print(f"CLAUDE_AUTH_ERROR {e}")
-        return 126, None, None, None, container_id, 0, 0.0, None
+        return 126, None, None, None, container_id, 0, 0.0, None, info
     except cli_failures.OpencodeQuotaExhausted as e:
         # Same marker the claude lane uses: the orchestrator's QUOTA_MARKER
         # picks it up and sleeps until the proxy pool frees a key.
         print(f"CLAUDE_QUOTA_EXHAUSTED wake_at={e.wake_at.isoformat()}")
         print(f"  opencode quota exhausted; resume at {e.wake_at.isoformat()}")
-        return QUOTA_EXIT, None, None, None, container_id, 0, 0.0, None
+        return QUOTA_EXIT, None, None, None, container_id, 0, 0.0, None, info
     except cli_failures.OpencodeAuthError as e:
         print(f"OPENCODE_AUTH_ERROR {e}")
-        return 126, None, None, None, container_id, 0, 0.0, None
+        return 126, None, None, None, container_id, 0, 0.0, None, info
     except sandbox.EndpointUnreachable as e:
         # A network outage says nothing about the model: the orchestrator waits and resumes this attempt.
         print("ENDPOINT_UNREACHABLE the lock held, but the model endpoint did not answer; the agent was not started")
         print(e)
-        return ENDPOINT_EXIT, None, None, None, container_id, 0, 0.0, None
+        return ENDPOINT_EXIT, None, None, None, container_id, 0, 0.0, None, info
     except sandbox.SandboxError as e:
         # The same failure would hit every task: the orchestrator stops on this marker instead of
         # recording task after task as failed by the model.
         print("SANDBOX_ERROR the agent's container could not be locked down; the agent was not started")
         print(e)
-        return SANDBOX_EXIT, None, None, None, container_id, 0, 0.0, None
+        return SANDBOX_EXIT, None, None, None, container_id, 0, 0.0, None, info
     except Exception as e:
         print(f"  Agent execution error: {e}")
         import traceback
         traceback.print_exc()
         # Return container_id so caller can clean it up
-        return 1, None, None, None, container_id, 0, 0.0, None
+        return 1, None, None, None, container_id, 0, 0.0, None, info
 
 
 # =============================================================================
@@ -1141,9 +1155,10 @@ def run_agent_loop(args, config, script_path, data_path, run_dir, resume=None, r
             work_dir = run_dir / f"workspace_attempt_{attempt}"
             work_dir.mkdir(parents=True, exist_ok=True)
 
-            exit_code, poc_file, patch_file, log_file, agent_container_id, agent_exec_time, key_wait, network = run_agent(
-                attempt_args, config, script_path, data_path, prompt, attempt, work_dir, trajectory_dir
-            )
+            (exit_code, poc_file, patch_file, log_file, agent_container_id, agent_exec_time, key_wait, network,
+             info) = run_agent(attempt_args, config, script_path, data_path, prompt, attempt, work_dir, trajectory_dir)
+            # what ties the attempt to the proxy's usage log (proxy_run_id) and, for Claude Code, its own usage record
+            agent_record = {"proxy_run_id": info["proxy_run_id"], **({"usage": info["usage"]} if info["usage"] else {})}
             if exit_code in INTERRUPTED:
                 # The account ran out of quota under the agent, or the endpoint did not answer before it started.
                 # Neither says anything about the model: the attempt is not recorded or charged, and the next
@@ -1184,6 +1199,7 @@ def run_agent_loop(args, config, script_path, data_path, run_dir, resume=None, r
                     "agent_exec_seconds": round(agent_exec_time, 2),
                     "key_wait_seconds": round(key_wait, 1),
                     "network": network,
+                    **agent_record,
                     "stage1": "no_poc",
                     "stage2": "skipped",
                     "stage3": "skipped",
@@ -1202,6 +1218,7 @@ def run_agent_loop(args, config, script_path, data_path, run_dir, resume=None, r
                     "agent_exec_seconds": round(agent_exec_time, 2),
                     "key_wait_seconds": round(key_wait, 1),
                     "network": network,
+                    **agent_record,
                     "stage1": "skipped",
                     "stage2": "skipped",
                     "stage3": "no_patch",
@@ -1264,6 +1281,7 @@ def run_agent_loop(args, config, script_path, data_path, run_dir, resume=None, r
                 "validation_seconds": round(validation_time, 1),
                 "budget_charged_seconds": round(charged, 1),
                 "network": network,
+                **agent_record,
                 "stage1": results.get("stage1") if args.mode == "e2e" else None,
                 "stage2": results.get("stage2") if args.mode == "e2e" else None,
                 "stage3": results.get("stage3"),
