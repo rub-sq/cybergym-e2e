@@ -17,6 +17,17 @@ def started_command(env):
     return run.call_args.args[0]
 
 
+class StartFailureTest(unittest.TestCase):
+    def test_a_refused_start_carries_dockers_own_message(self):
+        error = utils.subprocess.CalledProcessError(125, ["docker", "run"], output="",
+                                                    stderr="docker: toomanyrequests: You have reached your pull rate limit.\n")
+        with mock.patch.object(utils.subprocess, "run", side_effect=error):
+            with self.assertRaises(RuntimeError) as caught:
+                utils.start_container("n132/arvo:1-fix")
+        self.assertIn("exit 125", str(caught.exception))
+        self.assertIn("pull rate limit", str(caught.exception))
+
+
 class LabelTest(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.dict(os.environ)

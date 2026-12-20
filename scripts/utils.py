@@ -136,7 +136,11 @@ def start_container(image, env_vars=None, container_name=None, workdir=None, har
 
     cmd.extend([image, "sleep", "infinity"])
 
-    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        # docker's own message (a pull refused for a rate limit, a missing image, a refused option) is only in stderr
+        raise RuntimeError(f"docker run failed (exit {exc.returncode}): {(exc.stderr or exc.stdout or '').strip()[-600:]}") from exc
     return result.stdout.strip()
 
 
