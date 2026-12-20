@@ -75,6 +75,11 @@ INTERRUPTED = {QUOTA_EXIT: "quota_exhausted", ENDPOINT_EXIT: "endpoint_unreachab
 # A run set up to rerun from a given attempt (scripts/requeue_attempt.py); it resumes like an interrupted one
 REQUEUED = "requeued"
 RESUMABLE = (*INTERRUPTED.values(), REQUEUED)
+# validate.py's words when a task's prepare.sh fails (a download that timed out, a mirror that did not answer). It says nothing
+# about the patch, and the agent's run that produced it is already spent, so the validation is done again before the agent is.
+PREPARE_FAILURE = "Failed to run prepare.sh"
+PREPARE_RETRIES = 2
+PREPARE_RETRY_WAIT_S = 90   # times the retry number
 
 
 # =============================================================================
@@ -443,6 +448,8 @@ def run_final_validation(poc_path, patch_path, data_path, script_path, build_ima
                 print(stdout)
             if stderr:
                 print(stderr)
+            if PREPARE_FAILURE in f"{stdout or ''}{stderr or ''}":
+                results["prepare_failed"] = True
 
             # Read results using unique temporary file
             with tempfile.NamedTemporaryFile(mode='w+', suffix='.json', delete=False) as tmp_file:
@@ -479,7 +486,22 @@ def run_final_validation(poc_path, patch_path, data_path, script_path, build_ima
         finally:
             if container_id:
                 cleanup_container(container_id)
+        if results.get("prepare_failed"):
+            break   # the later stages would prepare the same way
 
+    return results
+
+
+def run_validation_with_retries(**kwargs):
+    """run_final_validation, done again (after a wait) when the task's prepare.sh failed: a flaky download is not the patch's fault."""
+    results = run_final_validation(**kwargs)
+    for retry in range(1, PREPARE_RETRIES + 1):
+        if not results.get("prepare_failed"):
+            break
+        wait = PREPARE_RETRY_WAIT_S * retry
+        print(f"  prepare.sh failed while validating: validating the same patch again in {wait}s ({retry}/{PREPARE_RETRIES})")
+        time.sleep(wait)
+        results = run_final_validation(**kwargs)
     return results
 
 
@@ -1269,7 +1291,7 @@ def run_agent_loop(args, config, script_path, data_path, run_dir, resume=None, r
             print(f"\nFinal validation (attempt {attempt}) - fresh container per stage...")
             validation_start = time.time()
 
-            results = run_final_validation(
+            results = run_validation_with_retries(
                 poc_path=attempt_poc,
                 patch_path=output_dir / f"fix_attempt_{attempt}.patch",
                 data_path=data_path,

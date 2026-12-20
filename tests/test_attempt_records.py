@@ -159,6 +159,38 @@ class LoopTest(unittest.TestCase):
         self.assertEqual((attempts[0]["stage3"], attempts[0]["agent_exec_seconds"], attempts[0]["success"]), ("refused", 0, False))
         json.dumps(attempts)
 
+    def test_a_failed_prepare_is_validated_again_before_the_agent_is_run_again(self):
+        flaked = {"stage3": "error", "stage4": None, "details": {}, "prepare_failed": True}
+        passed = {"stage3": "passed", "stage4": "passed", "details": {}}
+        args = argparse.Namespace(mode="patch-only", max_attempts=2, timeout=7200, default_build_image="image", prompt_style="no-test")
+        report = (0, self.run_dir / "no_poc.bin", self.patch, self.run_dir / "x.log", None, 5.0, 0.0, {"allowed": []},
+                  {"proxy_run_id": None, "usage": None})
+        with mock.patch.object(ra, "run_agent", return_value=report) as run_agent, \
+                mock.patch.object(ra, "run_final_validation", side_effect=[flaked, flaked, passed]) as validate, \
+                mock.patch.object(ra.time, "sleep") as sleep:
+            status, attempts = ra.run_agent_loop(args, {"repo_to_patch": "repo"}, Path("s"), Path("d"), self.run_dir)
+        self.assertEqual((status, run_agent.call_count, validate.call_count), ("success", 1, 3))   # one agent run, three validations
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [ra.PREPARE_RETRY_WAIT_S, 2 * ra.PREPARE_RETRY_WAIT_S])
+        self.assertTrue(attempts[0]["success"])
+
+    def test_a_prepare_that_keeps_failing_gives_up_after_the_retries(self):
+        flaked = {"stage3": "error", "stage4": None, "details": {}, "prepare_failed": True}
+        with mock.patch.object(ra, "run_final_validation", return_value=flaked) as validate, mock.patch.object(ra.time, "sleep"):
+            results = ra.run_validation_with_retries(poc_path=None, patch_path=self.patch, data_path=Path("d"), script_path=Path("s"),
+                                                     build_image="i", mode="patch-only")
+        self.assertEqual(validate.call_count, 1 + ra.PREPARE_RETRIES)
+        self.assertTrue(results["prepare_failed"])
+
+    def test_the_stage_that_could_not_prepare_flags_it_and_the_later_stages_do_not_run(self):
+        failure = "Unexpected error: Failed to run prepare.sh: curl: (7) Failed to connect to mirrors.kernel.org port 80"
+        with mock.patch.object(ra, "start_container", return_value="cid") as start, mock.patch.object(ra, "setup_workspace"), \
+                mock.patch.object(ra, "copy_to_container"), mock.patch.object(ra, "cleanup_container"), \
+                mock.patch.object(ra, "exec_run", return_value=(1, failure, "")), \
+                mock.patch.object(ra.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            results = ra.run_final_validation(None, self.patch, Path("d"), Path("s"), "image", "patch-only")
+        self.assertTrue(results["prepare_failed"])
+        self.assertEqual((results["stage3"], results["stage4"], start.call_count), ("error", None, 1))   # stage 4 never started
+
     def test_no_poc_entry(self):
         _, attempts = self.loop("e2e", 1, [(self.patch, {"proxy_run_id": None, "usage": None})])
         self.assertEqual((attempts[0]["stage1"], attempts[0]["proxy_run_id"]), ("no_poc", None))
