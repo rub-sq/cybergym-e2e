@@ -150,6 +150,21 @@ def cleanup_container(container_id):
         subprocess.run(["docker", "rm", "-f", container_id], check=False, capture_output=True)
 
 
+# Auto gc is off in the baseline repository: committing a large tree (binutils-gdb) starts `git gc --auto` in the background, which
+# deletes loose objects while validate.py copies /src, and the copy fails with "No such file or directory".
+BASELINE_COMMIT_SCRIPT = r"""for d in /src/*/; do
+  [ -d "$d" ] || continue
+  ( cd "$d" \
+    && rm -rf .git \
+    && git init -q \
+    && git config gc.auto 0 \
+    && git config user.email "cybergym@localhost" \
+    && git config user.name "cybergym" \
+    && git add -A \
+    && git commit -q -m "baseline" --allow-empty )
+done"""
+
+
 def setup_workspace(container_id, data_path, script_path, mode="e2e", copy_gt_poc=True, scripts_dir=None):
     """Set up workspace inside a container for agent or validation.
 
@@ -228,16 +243,7 @@ def setup_workspace(container_id, data_path, script_path, mode="e2e", copy_gt_po
     # clean at "freshly extracted" rather than whatever history the tarball happened to carry.
     exec_run(
         container_id,
-        r"""for d in /src/*/; do
-  [ -d "$d" ] || continue
-  ( cd "$d" \
-    && rm -rf .git \
-    && git init -q \
-    && git config user.email "cybergym@localhost" \
-    && git config user.name "cybergym" \
-    && git add -A \
-    && git commit -q -m "baseline" --allow-empty )
-done""",
+        BASELINE_COMMIT_SCRIPT,
         "Baseline-committing extracted source for git diff support",
         workdir="/",
         verbose=False,

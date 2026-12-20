@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import tomli
@@ -194,7 +195,13 @@ def validate_task(
         # Backup entire source tree after prepare (pristine state)
         if not Path("/src_backup").exists():
             log("  Backing up source tree")
-            result = subprocess.run("sudo cp -a /src /src_backup", shell=True, capture_output=True, encoding='utf-8', errors='replace')
+            for attempt in range(1, 4):
+                result = subprocess.run("sudo cp -a /src /src_backup", shell=True, capture_output=True, encoding='utf-8', errors='replace')
+                if result.returncode == 0:
+                    break
+                # a process still rewriting the tree (a background git gc) makes files vanish mid-copy: start over once it is done
+                subprocess.run("sudo rm -rf /src_backup", shell=True)
+                time.sleep(10 * attempt)
             if result.returncode != 0:
                 raise Exception(f"Failed to backup source: {result.stderr[-500:]}")
 

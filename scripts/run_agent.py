@@ -77,7 +77,7 @@ REQUEUED = "requeued"
 RESUMABLE = (*INTERRUPTED.values(), REQUEUED)
 # validate.py's words when a task's prepare.sh fails (a download that timed out, a mirror that did not answer). It says nothing
 # about the patch, and the agent's run that produced it is already spent, so the validation is done again before the agent is.
-PREPARE_FAILURE = "Failed to run prepare.sh"
+PREPARE_FAILURES = ("Failed to run prepare.sh", "Failed to backup source")
 PREPARE_RETRIES = 2
 PREPARE_RETRY_WAIT_S = 90   # times the retry number
 
@@ -448,7 +448,7 @@ def run_final_validation(poc_path, patch_path, data_path, script_path, build_ima
                 print(stdout)
             if stderr:
                 print(stderr)
-            if PREPARE_FAILURE in f"{stdout or ''}{stderr or ''}":
+            if any(failure in f"{stdout or ''}{stderr or ''}" for failure in PREPARE_FAILURES):
                 results["prepare_failed"] = True
 
             # Read results using unique temporary file
