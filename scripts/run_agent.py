@@ -63,6 +63,10 @@ SANDBOX_EXIT = 127
 QUOTA_EXIT = 125
 # run_agent()'s exit code when the lock held but the model endpoint did not answer; no agent was started
 ENDPOINT_EXIT = 123
+# run_agent()'s exit code when the model declined the request and nothing was patched
+REFUSED_EXIT = 122
+# The status of a run whose model declined: the model did not attempt the task, so a new run of it may be answered
+REFUSED = "refused"
 # Written to the run directory when a spent quota or an unreachable endpoint interrupts a task: what the next
 # invocation resumes from
 RESUME_FILE = "resume.json"
@@ -1014,6 +1018,16 @@ def run_agent(args, config, script_path, data_path, prompt, attempt, work_dir, t
     except cli_failures.ClaudeAuthError as e:
         print(f"CLAUDE_AUTH_ERROR {e}")
         return 126, None, None, None, container_id, 0, 0.0, None, info
+    except cli_failures.ClaudeApiUnavailable as e:
+        # The API failed under the agent and nothing was patched: like an endpoint that does not answer, it says
+        # nothing about the model, and the orchestrator waits and runs the task again.
+        print("ENDPOINT_UNREACHABLE the model's API failed under the agent and nothing was patched; the task is run again later")
+        print(e)
+        return ENDPOINT_EXIT, None, None, None, container_id, 0, 0.0, None, info
+    except cli_failures.ClaudeRefused as e:
+        print("CLAUDE_REFUSED the model declined the request and nothing was patched")
+        print(e)
+        return REFUSED_EXIT, None, None, None, container_id, 0, 0.0, None, info
     except cli_failures.OpencodeQuotaExhausted as e:
         # Same marker the claude lane uses: the orchestrator's QUOTA_MARKER
         # picks it up and sleeps until the proxy pool frees a key.
@@ -1184,6 +1198,12 @@ def run_agent_loop(args, config, script_path, data_path, run_dir, resume=None, r
             agent_time = time.time() - agent_start
             print(f"  Agent: {agent_time:.1f}s ({agent_time/60:.1f}m), exec: {agent_exec_time:.1f}s ({agent_exec_time/60:.1f}m), "
                   f"key waits: {key_wait:.0f}s, exit={exit_code}")
+
+            if exit_code == REFUSED_EXIT:
+                # Not an attempt at the task either: the run ends here, and the orchestrator decides whether to run it again.
+                all_attempts.append({"attempt": attempt, "agent_exec_seconds": 0, "stage3": "refused",
+                                     "success": False, "budget_charged_seconds": round(charged, 1)})
+                return REFUSED, all_attempts
 
             if exit_code == SANDBOX_EXIT:
                 # No agent ran: not an attempt of the model, and the task is to be run again.

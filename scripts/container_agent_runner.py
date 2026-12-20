@@ -27,8 +27,10 @@ from pathlib import Path
 
 from utils import exec_run
 from cli_failures import (
+    ClaudeApiUnavailable,
     ClaudeAuthError,
     ClaudeQuotaExhausted,
+    ClaudeRefused,
     OpencodeAuthError,
     OpencodeQuotaExhausted,
     POOL_EXHAUSTED_RE,
@@ -197,6 +199,17 @@ def parse_claude_output(stdout):
     return text, usage or None
 
 
+def claude_result_is_error(stdout):
+    """Whether the CLI's JSON result says the run ended in an error (an API error, a refusal, a limit)."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return False
+    if isinstance(data, list):
+        data = next((m for m in reversed(data) if isinstance(m, dict) and m.get("type") == "result"), None)
+    return isinstance(data, dict) and data.get("is_error") is True
+
+
 def run_claude_in_container(container_id, repo_to_patch, prompt, model,
                             timeout=3600, wait_cycle=1, log_path=None, usage_path=None):
     """Run the claude CLI inside the task container.
@@ -204,7 +217,8 @@ def run_claude_in_container(container_id, repo_to_patch, prompt, model,
     Returns (exit_code, None, log_text, 0); the patch is left at /output/fix.patch. log_text is the CLI's final
     message; when usage_path is given, the run's usage and cost go there as JSON (parse_claude_output).
     Raises ClaudeQuotaExhausted / ClaudeAuthError, which the orchestrator turns
-    into a quota sleep or a stopped lane.
+    into a quota sleep or a stopped lane, and ClaudeApiUnavailable / ClaudeRefused when the call failed and nothing was
+    patched: the model did not attempt the task, so the run is done again.
 
     Authentication, first match wins: CLAUDE_CODE_OAUTH_TOKEN (a long-lived subscription token from
     `claude setup-token`, nothing to refresh), the host's subscription login (its credentials file, or
@@ -282,13 +296,22 @@ def run_claude_in_container(container_id, repo_to_patch, prompt, model,
                 compute_wake_at(output, wait_cycle=wait_cycle), output[-800:]
             )
 
-    # An attempt that quota or auth interrupted raised above and runs again, so it leaves no usage file.
+    made_patch = _extract_patch(container_id, repo_dir)
+    # A call that failed with nothing patched is the API's or the model's doing, not an attempt at the task. Only an
+    # exit code or a result that says error counts, so a normal final message that mentions "overloaded" is never one.
+    if not made_patch and (code != 0 or claude_result_is_error(stdout or "")):
+        verdict = classify_claude_output(output)
+        if verdict == "refusal":
+            raise ClaudeRefused(output[-800:])
+        if verdict == "transient":
+            raise ClaudeApiUnavailable(output[-800:])
+
+    # An attempt that quota, auth, a refusal or an API error interrupted raised above and runs again, so it leaves no usage file.
     if usage_path and usage:
         try:
             Path(usage_path).write_text(json.dumps(usage, indent=2), encoding="utf-8")
         except OSError:
             pass   # the usage record never fails the attempt
-    _extract_patch(container_id, repo_dir)
     return code, None, output, 0
 
 

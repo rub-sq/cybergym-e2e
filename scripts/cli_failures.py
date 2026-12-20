@@ -44,6 +44,13 @@ TRANSIENT_PATTERNS = (
     r"overloaded",
 )
 
+# The model or the API's safety layer declined the request: the CLI prints its own wording as the error result.
+REFUSAL_PATTERNS = (
+    r"unable to respond to this request",
+    r"appears to violate our usage polic",
+    r"stop_reason\W{1,4}refusal",
+)
+
 WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 MONTHS = {m: i + 1 for i, m in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
@@ -51,6 +58,22 @@ CLOCK_PATTERN = (
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>am|pm)?"
     r"(?:\s*\((?P<timezone>[A-Za-z_]+(?:/[A-Za-z0-9_+.-]+)+)\))?"
 )
+
+
+class ClaudeApiUnavailable(Exception):
+    """The API failed under the agent (server error, overload, a dropped connection) and nothing was patched."""
+
+    def __init__(self, evidence: str):
+        super().__init__(f"Claude API unavailable: {evidence[-200:]}")
+        self.evidence = evidence
+
+
+class ClaudeRefused(Exception):
+    """The model, or the API's safety layer, declined the request and nothing was patched."""
+
+    def __init__(self, evidence: str):
+        super().__init__(f"Claude declined the request: {evidence[-200:]}")
+        self.evidence = evidence
 
 
 class ClaudeQuotaExhausted(Exception):
@@ -218,13 +241,16 @@ def parse_quota_reset(text, now=None):
 
 
 def classify_claude_output(text):
-    """Return 'quota', 'auth', 'transient' or 'other' for Claude CLI output."""
+    """Return 'quota', 'auth', 'refusal', 'transient' or 'other' for Claude CLI output."""
     for pattern in AUTH_PATTERNS:
         if re.search(pattern, text, re.IGNORECASE):
             return "auth"
     for pattern in QUOTA_PATTERNS:
         if re.search(pattern, text, re.IGNORECASE):
             return "quota"
+    for pattern in REFUSAL_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return "refusal"
     for pattern in TRANSIENT_PATTERNS:
         if re.search(pattern, text, re.IGNORECASE):
             return "transient"

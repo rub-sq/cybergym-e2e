@@ -97,6 +97,17 @@ class RunAgentTest(unittest.TestCase):
         self.assertRegex(info["proxy_run_id"], r"^repo-a1-")
 
 
+    def test_an_api_error_or_a_refusal_under_the_claude_agent_is_not_an_attempt(self):
+        for error, exit_code in ((ra.cli_failures.ClaudeApiUnavailable("overloaded"), ra.ENDPOINT_EXIT),
+                                 (ra.cli_failures.ClaudeRefused("declined"), ra.REFUSED_EXIT)):
+            with self.subTest(error=type(error).__name__), \
+                    mock.patch.object(ra.container_agent_runner, "run_claude_in_container", side_effect=error):
+                got, *_ = self.run_lane("claude-code-host", attempt=1)
+            self.assertEqual(got, exit_code)
+        self.assertEqual(ra.INTERRUPTED[ra.ENDPOINT_EXIT], "endpoint_unreachable")   # an API error waits and is run again
+        self.assertNotIn(ra.REFUSED_EXIT, ra.INTERRUPTED)                              # a refusal is its own status
+
+
 class LoopTest(unittest.TestCase):
     """run_agent_loop(): every kind of attempt entry carries what run_agent reported."""
 
@@ -138,6 +149,15 @@ class LoopTest(unittest.TestCase):
         self.assertEqual((second["success"], second["proxy_run_id"]), (True, "repo-a2-bbbb2222"))
         self.assertNotIn("usage", second)   # only a Claude Code attempt has one
         json.dumps(attempts)                # summary.json takes them as they are
+
+    def test_a_refused_run_ends_with_its_own_status_and_no_attempt_of_the_model(self):
+        args = argparse.Namespace(mode="patch-only", max_attempts=2, timeout=7200, default_build_image="image", prompt_style="no-test")
+        refused = (ra.REFUSED_EXIT, None, None, None, None, 0, 0.0, None, {"proxy_run_id": None, "usage": None})
+        with mock.patch.object(ra, "run_agent", return_value=refused) as run_agent:
+            status, attempts = ra.run_agent_loop(args, {"repo_to_patch": "repo"}, Path("s"), Path("d"), self.run_dir)
+        self.assertEqual((status, run_agent.call_count), ("refused", 1))   # no second attempt: the orchestrator runs the job again
+        self.assertEqual((attempts[0]["stage3"], attempts[0]["agent_exec_seconds"], attempts[0]["success"]), ("refused", 0, False))
+        json.dumps(attempts)
 
     def test_no_poc_entry(self):
         _, attempts = self.loop("e2e", 1, [(self.patch, {"proxy_run_id": None, "usage": None})])
