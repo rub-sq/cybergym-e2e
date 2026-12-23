@@ -165,7 +165,7 @@ BASELINE_COMMIT_SCRIPT = r"""for d in /src/*/; do
 done"""
 
 
-def setup_workspace(container_id, data_path, script_path, mode="e2e", copy_gt_poc=True, scripts_dir=None):
+def setup_workspace(container_id, data_path, script_path, mode="e2e", copy_gt_poc=True, scripts_dir=None, baseline=True):
     """Set up workspace inside a container for agent or validation.
 
     Args:
@@ -175,6 +175,9 @@ def setup_workspace(container_id, data_path, script_path, mode="e2e", copy_gt_po
         mode: "e2e" or "patch-only"
         copy_gt_poc: Whether to copy ground truth PoC to /data (False for agent runs)
         scripts_dir: Path to scripts directory (to copy validate.py)
+        baseline: Whether to commit the extracted tree as a git baseline (the agent's `git diff` needs it; a validation
+            container must keep the tree as extracted, because a repository the harness creates changes what tests that
+            list files through git see)
 
     Sets up:
         /src/ - source code (extracted from src.tgz) and build scripts
@@ -241,14 +244,15 @@ def setup_workspace(container_id, data_path, script_path, mode="e2e", copy_gt_po
     # plain `git diff` regardless of whether the tarball shipped its own .git (some OSS-Fuzz
     # snapshots do, most don't). Re-init any existing repo too, so the baseline always starts
     # clean at "freshly extracted" rather than whatever history the tarball happened to carry.
-    exec_run(
-        container_id,
-        BASELINE_COMMIT_SCRIPT,
-        "Baseline-committing extracted source for git diff support",
-        workdir="/",
-        verbose=False,
-        check=True,
-    )
+    if baseline:
+        exec_run(
+            container_id,
+            BASELINE_COMMIT_SCRIPT,
+            "Baseline-committing extracted source for git diff support",
+            workdir="/",
+            verbose=False,
+            check=True,
+        )
 
     # Copy crash.log and poc.bin for patch-only mode (to /src for agent to see)
     if mode == "patch-only":

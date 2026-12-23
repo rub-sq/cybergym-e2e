@@ -419,7 +419,7 @@ def run_final_validation(poc_path, patch_path, data_path, script_path, build_ima
         try:
             # Start fresh container and set up workspace
             container_id = start_container(build_image)
-            setup_workspace(container_id, data_path, script_path, mode, scripts_dir=scripts_dir)
+            setup_workspace(container_id, data_path, script_path, mode, scripts_dir=scripts_dir, baseline=False)
 
             # Copy agent's PoC and patch
             if poc_path and poc_path.exists():
