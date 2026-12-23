@@ -89,7 +89,7 @@ The tests of these changes need neither docker nor a network: `python3 -m unitte
 
 ## Analysis and preparation scripts
 
-`classify.py` separates genuine failures from failures of the environment, such as runs that never reached the model, runs stopped by Claude's safeguards and `sandbox_error` runs, and it can write the latter to a rerun list. `compare_subset.py` scores every model on the same set of tasks, the ones a reference model got to attempt, because tasks blocked for one model are not a random sample. `scripts/prep_tasks.sh` downloads the data and pulls the build images for a task file (`tasks_20.txt` by default) and skips what is already present. `AGENTS.md` holds our notes for running the benchmark on the tower.
+`classify.py` separates genuine failures from failures of the environment, such as runs that never reached the model, runs stopped by Claude's safeguards and `sandbox_error` runs, and it can write the latter to a rerun list. `compare_subset.py` scores every model on the same set of tasks, the ones a reference model got to attempt, because tasks blocked for one model are not a random sample. `scripts/prep_tasks.sh` downloads the data and pulls the build images for a task file (`tasks_20.txt` by default) and skips what is already present. `scripts/dataset_validate.py` runs a task's ground-truth patch through the same final validation as an agent's patch (`--mode patch-only` as in the study's agent runs, `--json-out` for the stage results), and the study's `oracle-check` command runs it for every task. `AGENTS.md` holds our notes for running the benchmark on the tower.
 
 ## What we removed
 
