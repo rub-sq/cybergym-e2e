@@ -58,6 +58,8 @@ Claude Code is now 2.1.323 and opencode 2.2.7, pinned in `run_agent.py` (`CLAUDE
 
 Claude Code is installed with Anthropic's native installer, which brings a single binary. Its current npm package requires Node 22, which older task images cannot install. Both Claude lanes, ours and upstream's `claude-code` lane, now use the same installer. Upstream's lane also gave the agent user sudo without a password. We removed that rule, because the agent should not become root and `no-new-privileges` would block it anyway.
 
+The opencode installer retries a reset download up to eight times with growing, jittered waits (about six to nine minutes in all), because containers that start together are reset by opencode.ai (curl 35) for minutes at a time, which cost whole attempts when twelve to fourteen started at once.
+
 OpenHands stays at 1.0.0, the version upstream used. Its installer retries the network steps, since a single dropped connection to astral.sh used to cost a whole attempt, and it patches the `binaryornot` package, whose Python 2 code breaks on Python 3.13. `install_validate_deps.sh` no longer installs uv and a standalone Python in every container. Those downloads failed more than a thousand times in the August run and broke about 385 tasks at validation. `validate.py` needs only tomli, which the container's own Python provides, or which it installs as a small wheel.
 
 ## Workspace, prompt and validation fixes

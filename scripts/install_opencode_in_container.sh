@@ -18,13 +18,15 @@ apt-get install -y ripgrep || {
     install -m 755 /tmp/ripgrep-14.1.1-x86_64-unknown-linux-musl/rg /usr/local/bin/rg
 }
 
-# Retried: a single dropped connection to opencode.ai (curl 35) cost two attempts once. pipefail in
-# the subshell so a failed download is not masked by bash exiting 0 on empty input; a bash loop
-# instead of curl's --retry-all-errors, which older task images (curl < 7.71) do not know.
-for i in 1 2 3 4 5; do
+# Retried with growing, jittered waits: containers that start together are reset by opencode.ai (curl 35) for minutes, and a
+# single dropped connection cost two attempts once. pipefail in the subshell so a failed download is not masked by bash
+# exiting 0 on empty input; a bash loop instead of curl's --retry-all-errors, which older task images (curl < 7.71) do not know.
+# The waits add up to six to nine minutes, well inside the 30 minutes run_agent.py gives the installation.
+for i in 1 2 3 4 5 6 7 8; do
     ( set -o pipefail; curl -fsSL https://opencode.ai/v2/install | VERSION="${OPENCODE_VERSION:?}" bash ) && break
-    echo "opencode installer failed (try $i/5); retrying in 10s" >&2
-    sleep 10
+    wait_s=$(( 10 * i + RANDOM % 20 ))
+    echo "opencode installer failed (try $i/8); retrying in ${wait_s}s" >&2
+    sleep "$wait_s"
 done
 
 install -m 755 "$HOME/.opencode/bin/opencode" /usr/local/bin/opencode
